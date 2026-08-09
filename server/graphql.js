@@ -11,14 +11,14 @@ function handleGraphQL(req, res) {
 
   try {
     const widgets = db.getAll();
+    const analyticsMap = analyticsDb.getAnalyticsMap(widgets.map((w) => w.id));
     const resultWidgets = widgets.map((w) => {
-      const stats = analyticsDb.getAnalytics(w.id);
       return {
         id: w.id,
         name: w.name,
         type: w.type,
         config: w.config,
-        views: stats.totalViews,
+        views: analyticsMap.get(w.id) || 0,
         createdAt: w.createdAt,
       };
     });

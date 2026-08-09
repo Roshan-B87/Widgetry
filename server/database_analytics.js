@@ -84,6 +84,19 @@ function getAnalytics(widgetId) {
   };
 }
 
+function getAnalyticsMap(widgetIds = []) {
+  const hits = getAll();
+  const requested = new Set(widgetIds);
+  const counts = new Map();
+
+  hits.forEach((hit) => {
+    if (!requested.has(hit.widgetId)) return;
+    counts.set(hit.widgetId, (counts.get(hit.widgetId) || 0) + 1);
+  });
+
+  return counts;
+}
+
 function getDetailedAnalytics(widgetId) {
   const stats = getAnalytics(widgetId);
   const hits = getAll().filter((h) => h.widgetId === widgetId);
@@ -168,5 +181,6 @@ function getDetailedAnalytics(widgetId) {
 module.exports = {
   recordHit,
   getAnalytics,
+  getAnalyticsMap,
   getDetailedAnalytics,
 };
