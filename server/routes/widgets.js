@@ -1,25 +1,33 @@
 const express = require('express');
 const router = express.Router();
 const axios = require('axios');
-const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const db = require('../database');
 const analyticsDb = require('../database_analytics');
 const auditDb = require('../database_audits');
 const { apiCache } = require('../middleware/cache');
-
-const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_widgetry_key';
+const { verifyJwtFromRequest } = require('../utils/authToken');
+const { validateOutboundWebhookUrl } = require('../utils/network');
 
 // Helper to get optional user from request headers
 function getOptionalUser(req) {
-  const authHeader = req.header('Authorization');
-  if (!authHeader) return null;
-  const tokenParts = authHeader.split(' ');
-  if (tokenParts.length !== 2 || tokenParts[0] !== 'Bearer') return null;
-  try {
-    return jwt.verify(tokenParts[1], JWT_SECRET);
-  } catch (err) {
-    return null;
-  }
+  return verifyJwtFromRequest(req);
+}
+
+function getWidgetEtag(widget) {
+  const fingerprint = `${widget.id}:${widget.updatedAt || ''}:${widget.name || ''}`;
+  return `"${crypto.createHash('sha1').update(fingerprint).digest('hex')}"`;
+}
+
+function escapeSvgText(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 // GET all widgets (optionally filtered by user)
@@ -39,12 +47,15 @@ router.get('/', (req, res) => {
       filteredWidgets = widgets.filter((w) => !w.userId);
     }
 
+    const analyticsMap = analyticsDb.getAnalyticsMap(
+      filteredWidgets.map((w) => w.id),
+    );
+
     // Attach views analytics count
     const result = filteredWidgets.map((w) => {
-      const stats = analyticsDb.getAnalytics(w.id);
       return {
         ...w,
-        views: stats.totalViews,
+        views: analyticsMap.get(w.id) || 0,
       };
     });
 
@@ -125,6 +136,12 @@ router.get('/:id', (req, res) => {
       }
     }
 
+    const etag = getWidgetEtag(widget);
+    if (req.headers['if-none-match'] === etag) {
+      return res.status(304).end();
+    }
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'private, max-age=30');
     res.json(widget);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch widget' });
@@ -161,6 +178,10 @@ router.post('/:id/trigger-webhook', async (req, res) => {
       return res
         .status(400)
         .json({ error: 'No outbound webhook URL configured' });
+    }
+    const validation = validateOutboundWebhookUrl(targetUrl);
+    if (!validation.valid) {
+      return res.status(400).json({ error: validation.reason });
     }
 
     const payload = {
@@ -202,6 +223,44 @@ router.post('/', (req, res) => {
     res.status(201).json(newWidget);
   } catch (err) {
     res.status(500).json({ error: 'Failed to create widget' });
+  }
+});
+
+// POST bulk import widgets
+router.post('/import', (req, res) => {
+  try {
+    const user = getOptionalUser(req);
+    const userId = user ? user.id : null;
+    const { items } = req.body || {};
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return res
+        .status(400)
+        .json({ error: 'items must be a non-empty array of widget payloads' });
+    }
+
+    const created = [];
+    for (const item of items) {
+      if (!item || typeof item !== 'object' || !item.type) continue;
+      const widget = db.create({
+        type: item.type,
+        name: item.name,
+        config: item.config || {},
+        userId,
+      });
+      created.push(widget);
+    }
+
+    if (created.length === 0) {
+      return res.status(400).json({ error: 'No valid widget items provided' });
+    }
+
+    res.status(201).json({
+      importedCount: created.length,
+      widgets: created,
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to import widgets' });
   }
 });
 
@@ -329,8 +388,12 @@ router.get('/render/:id.svg', (req, res) => {
       return res.status(404).send('<svg xmlns="http://www.w3.org/2000/svg"><text y="20">Widget not found</text></svg>');
     }
 
-    const title = widget.name || 'Widget';
-    const type = widget.type || 'Standard';
+    const title = escapeSvgText(widget.name || 'Widget');
+    const type = escapeSvgText(widget.type || 'Standard');
+    const etag = getWidgetEtag(widget);
+    if (req.headers['if-none-match'] === etag) {
+      return res.status(304).end();
+    }
 
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200">
       <rect width="100%" height="100%" rx="12" fill="#1b2542"/>
@@ -340,7 +403,8 @@ router.get('/render/:id.svg', (req, res) => {
     </svg>`;
 
     res.setHeader('Content-Type', 'image/svg+xml');
-    res.setHeader('Cache-Control', 'max-age=60');
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'public, max-age=60');
     res.send(svg);
   } catch (err) {
     res.status(500).send('<svg xmlns="http://www.w3.org/2000/svg"><text y="20">Rendering Error</text></svg>');
@@ -794,6 +858,65 @@ router.post('/:id/share-org', (req, res) => {
 const SPOTIFY_CLIENT_ID = process.env.SPOTIFY_CLIENT_ID || 'dummy_spotify_client_id';
 const SPOTIFY_CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET || 'dummy_spotify_client_secret';
 
+async function refreshSpotifyTokenIfNeeded(widget) {
+  const config = widget.config || {};
+  let {
+    spotifyAccessToken,
+    spotifyRefreshToken,
+    spotifyTokenExpiresAt,
+  } = config;
+
+  if (!spotifyAccessToken || !spotifyRefreshToken || !spotifyTokenExpiresAt) {
+    return {
+      accessToken: spotifyAccessToken,
+      refreshToken: spotifyRefreshToken,
+      expiresAt: spotifyTokenExpiresAt,
+    };
+  }
+
+  if (Date.now() < spotifyTokenExpiresAt - 60000) {
+    return {
+      accessToken: spotifyAccessToken,
+      refreshToken: spotifyRefreshToken,
+      expiresAt: spotifyTokenExpiresAt,
+    };
+  }
+
+  const params = new URLSearchParams();
+  params.append('grant_type', 'refresh_token');
+  params.append('refresh_token', spotifyRefreshToken);
+  params.append('client_id', SPOTIFY_CLIENT_ID);
+  params.append('client_secret', SPOTIFY_CLIENT_SECRET);
+
+  const refreshRes = await axios.post(
+    'https://accounts.spotify.com/api/token',
+    params,
+    {
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    },
+  );
+
+  spotifyAccessToken = refreshRes.data.access_token;
+  if (refreshRes.data.refresh_token) {
+    spotifyRefreshToken = refreshRes.data.refresh_token;
+  }
+  spotifyTokenExpiresAt = Date.now() + refreshRes.data.expires_in * 1000;
+
+  db.update(widget.id, {
+    config: {
+      spotifyAccessToken,
+      spotifyRefreshToken,
+      spotifyTokenExpiresAt,
+    },
+  });
+
+  return {
+    accessToken: spotifyAccessToken,
+    refreshToken: spotifyRefreshToken,
+    expiresAt: spotifyTokenExpiresAt,
+  };
+}
+
 // GET /api/widgets/spotify/login
 router.get('/spotify/login', (req, res) => {
   const widgetId = req.query.widgetId;
@@ -854,13 +977,14 @@ router.get('/spotify/callback', async (req, res) => {
       return res.status(404).send('Widget not found');
     }
 
-    if (!widget.config) widget.config = {};
-    widget.config.spotifyConnected = true;
-    widget.config.spotifyAccessToken = access_token;
-    widget.config.spotifyRefreshToken = refresh_token;
-    widget.config.spotifyTokenExpiresAt = Date.now() + expires_in * 1000;
-
-    db.update(widgetId, widget);
+    db.update(widgetId, {
+      config: {
+        spotifyConnected: true,
+        spotifyAccessToken: access_token,
+        spotifyRefreshToken: refresh_token,
+        spotifyTokenExpiresAt: Date.now() + expires_in * 1000,
+      },
+    });
 
     res.send(`
       <html>
@@ -883,12 +1007,14 @@ router.get('/spotify/callback', async (req, res) => {
     // Simulate successful link in sandbox mode if dummy credentials used
     const widget = db.getById(widgetId);
     if (widget) {
-      if (!widget.config) widget.config = {};
-      widget.config.spotifyConnected = true;
-      widget.config.spotifyAccessToken = 'dummy_access_token';
-      widget.config.spotifyRefreshToken = 'dummy_refresh_token';
-      widget.config.spotifyTokenExpiresAt = Date.now() + 3600 * 1000;
-      db.update(widgetId, widget);
+      db.update(widgetId, {
+        config: {
+          spotifyConnected: true,
+          spotifyAccessToken: 'dummy_access_token',
+          spotifyRefreshToken: 'dummy_refresh_token',
+          spotifyTokenExpiresAt: Date.now() + 3600 * 1000,
+        },
+      });
     }
 
     res.send(`
@@ -917,7 +1043,7 @@ router.get('/spotify/currently-playing/:widgetId', async (req, res) => {
     return res.status(400).json({ error: 'Spotify account not connected' });
   }
 
-  let { spotifyAccessToken, spotifyRefreshToken, spotifyTokenExpiresAt } = widget.config;
+  let { spotifyAccessToken } = widget.config;
 
   if (SPOTIFY_CLIENT_ID === 'dummy_spotify_client_id' || spotifyAccessToken === 'dummy_access_token') {
     return res.json({
@@ -931,35 +1057,12 @@ router.get('/spotify/currently-playing/:widgetId', async (req, res) => {
     });
   }
 
-  // Refresh token if expired
-  if (Date.now() >= spotifyTokenExpiresAt - 60000) {
-    try {
-      const params = new URLSearchParams();
-      params.append('grant_type', 'refresh_token');
-      params.append('refresh_token', spotifyRefreshToken);
-      params.append('client_id', SPOTIFY_CLIENT_ID);
-      params.append('client_secret', SPOTIFY_CLIENT_SECRET);
-
-      const refreshRes = await axios.post('https://accounts.spotify.com/api/token', params, {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded'
-        }
-      });
-
-      spotifyAccessToken = refreshRes.data.access_token;
-      if (refreshRes.data.refresh_token) {
-        spotifyRefreshToken = refreshRes.data.refresh_token;
-      }
-      spotifyTokenExpiresAt = Date.now() + refreshRes.data.expires_in * 1000;
-
-      widget.config.spotifyAccessToken = spotifyAccessToken;
-      widget.config.spotifyRefreshToken = spotifyRefreshToken;
-      widget.config.spotifyTokenExpiresAt = spotifyTokenExpiresAt;
-      db.update(widget.id, widget);
-    } catch (err) {
-      console.error('Failed to refresh Spotify token:', err.message);
-      return res.status(502).json({ error: 'Failed to refresh Spotify session' });
-    }
+  try {
+    const tokenInfo = await refreshSpotifyTokenIfNeeded(widget);
+    spotifyAccessToken = tokenInfo.accessToken;
+  } catch (err) {
+    console.error('Failed to refresh Spotify token:', err.message);
+    return res.status(502).json({ error: 'Failed to refresh Spotify session' });
   }
 
   try {
@@ -1022,34 +1125,13 @@ router.get('/spotify/playlist/:playlistId/:widgetId', async (req, res) => {
     return res.json({ tracks: mockTracks });
   }
 
-  let { spotifyAccessToken, spotifyRefreshToken, spotifyTokenExpiresAt } = widget.config;
-
-  if (Date.now() >= spotifyTokenExpiresAt - 60000) {
-    try {
-      const params = new URLSearchParams();
-      params.append('grant_type', 'refresh_token');
-      params.append('refresh_token', spotifyRefreshToken);
-      params.append('client_id', SPOTIFY_CLIENT_ID);
-      params.append('client_secret', SPOTIFY_CLIENT_SECRET);
-
-      const refreshRes = await axios.post('https://accounts.spotify.com/api/token', params, {
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
-      });
-
-      spotifyAccessToken = refreshRes.data.access_token;
-      if (refreshRes.data.refresh_token) {
-        spotifyRefreshToken = refreshRes.data.refresh_token;
-      }
-      spotifyTokenExpiresAt = Date.now() + refreshRes.data.expires_in * 1000;
-
-      widget.config.spotifyAccessToken = spotifyAccessToken;
-      widget.config.spotifyRefreshToken = spotifyRefreshToken;
-      widget.config.spotifyTokenExpiresAt = spotifyTokenExpiresAt;
-      db.update(widget.id, widget);
-    } catch (err) {
-      console.error('Failed to refresh Spotify token for playlist:', err.message);
-      return res.status(502).json({ error: 'Failed to refresh Spotify session' });
-    }
+  let spotifyAccessToken = widget.config.spotifyAccessToken;
+  try {
+    const tokenInfo = await refreshSpotifyTokenIfNeeded(widget);
+    spotifyAccessToken = tokenInfo.accessToken;
+  } catch (err) {
+    console.error('Failed to refresh Spotify token for playlist:', err.message);
+    return res.status(502).json({ error: 'Failed to refresh Spotify session' });
   }
 
   try {
